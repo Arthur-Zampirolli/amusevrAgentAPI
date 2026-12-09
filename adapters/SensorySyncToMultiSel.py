@@ -24,6 +24,28 @@ from typing import Any, Iterable
 class MultiSelParser:
     """Converte o JSON de análise de vídeo 360 (efeitos/keyframes) para MultiSEL XML."""
 
+    # Nome do efeito no SensorySynch360 -> tipo MultiSEL lido pelo AMUSEVR (Assets/Scripts/Data/MultiSel.cs).
+    # None = o AMUSEVR não tem esse efeito; ele é omitido do XML e listado em self.warnings.
+    EFFECT_TYPE_MAP = {
+        "Heat": "HeatType",
+        "Cold": None,
+        "Wind": "WindType",
+        "Aroma": "ScentType",
+        "Scent": "ScentType",
+        "Light": "LightType",
+        "Vibration": "VibrationType",
+        "Steam": "SteamType",
+    }
+
+    # Aroma padrão do AMUSEVR (primeira opção do ScentTypeDropdown / cápsulas do Moodo)
+    DEFAULT_SCENT = "Sea Breeze"
+
+    # opts do SensorySynch360 -> <property> extra no MultiSEL (o AMUSEVR ignora nomes que não conhece)
+    OPTS_TO_PROPERTY = {
+        "aromaType": "scent",
+        "lightColor": "color",
+    }
+
     def __init__(
         self,
         project_id: str = "Project-1",
@@ -43,6 +65,9 @@ class MultiSelParser:
         self.radius = radius
         self.fps = fps
         self.time_unit = time_unit
+        self.warnings: list[str] = []
+        # Efeitos já convertidos da última chamada a convert() (usado para montar amusevr_effects)
+        self.parsed: list[dict[str, Any]] = []
 
     # ----------------------------
     # Public API
@@ -62,6 +87,7 @@ class MultiSelParser:
         - lista de efeitos (formato do output-pao.json)
         - dict contendo a lista em chaves comuns (effects, data, result, output, annotations)
         """
+        self.warnings = []
         effects_data = self._extract_effects(self._load(source))
         root = self._build_multisel(effects_data, video_src=video_src, video_duration=video_duration)
         xml_str = self._to_string(root)
@@ -212,6 +238,7 @@ class MultiSelParser:
         ET.SubElement(head, "meta", {"name": "year", "value": self.year})
 
         parsed_effects, max_end = self._parse_effects(effects_data)
+        self.parsed = parsed_effects
         duration = video_duration if video_duration is not None else max_end
 
         body = ET.SubElement(multisel, "body", {"primaryComponent": self.scene_id})
@@ -235,13 +262,19 @@ class MultiSelParser:
             type_counters[prefix] = type_counters.get(prefix, 0) + 1
             eff_id = f"{prefix}-{type_counters[prefix]}_{scene_suffix}"
 
-            effect_el = ET.SubElement(scene, "effect", {"id": eff_id, "type": eff["type_name"]})
+            effect_attrs = {"id": eff_id, "type": eff["type_name"]}
+            if eff["type_name"] == "ScentType":
+                # O MultiSel.importProject() do AMUSEVR lê o aroma do atributo "value" do <effect> (obrigatório)
+                effect_attrs["value"] = str(eff["extra"].get("scent") or self.DEFAULT_SCENT)
+            effect_el = ET.SubElement(scene, "effect", effect_attrs)
             ET.SubElement(effect_el, "property", {"name": "duration", "value": self._fmt_num(eff["duration"])})
             ET.SubElement(effect_el, "property", {"name": "x", "value": self._fmt_num(eff["x"])})
             ET.SubElement(effect_el, "property", {"name": "y", "value": self._fmt_num(eff["y"])})
             ET.SubElement(effect_el, "property", {"name": "z", "value": self._fmt_num(eff["z"])})
             ET.SubElement(effect_el, "property", {"name": "loop", "value": "false"})
             ET.SubElement(effect_el, "property", {"name": "intensity", "value": self._fmt_num(eff["intensity"])})
+            for name, value in eff["extra"].items():
+                ET.SubElement(effect_el, "property", {"name": name, "value": str(value)})
             relation_specs.append((eff_id, eff["start"]))
 
         scene.append(ET.Comment("Relações desta cena"))
@@ -257,17 +290,37 @@ class MultiSelParser:
             if not keyframes:
                 continue
 
+            source_type = str(eff.get("effectType", "Effect")).strip()
+            if source_type in self.EFFECT_TYPE_MAP:
+                type_name = self.EFFECT_TYPE_MAP[source_type]
+            else:
+                type_name = self._effect_type_name(source_type)
+            if type_name is None:
+                label = eff.get("sourceTag")
+                self.warnings.append(
+                    f"Efeito '{source_type}'" + (f" ({label})" if label else "")
+                    + " omitido: o AMUSEVR não tem esse tipo de efeito"
+                )
+                continue
+
             times = sorted(float(k) for k in keyframes.keys())
             start_t = times[0]
             end_t = times[-1]
             if self.time_unit == "frames":
                 start_t /= self.fps
                 end_t /= self.fps
-            duration = max(0.0, end_t - start_t)
+            # O AMUSEVR faz int.Parse em duration e delay, e duration 0 vira loop: segundos inteiros, mínimo 1
+            start_t = float(round(start_t))
+            end_t = float(round(end_t))
+            duration = max(1.0, end_t - start_t)
+            end_t = start_t + duration
             max_end = max(max_end, end_t)
 
             rep = self._pick_position_keyframe(keyframes) or {}
-            if "xyz" in rep and isinstance(rep["xyz"], dict):
+            if eff.get("isAmbient") or ("centerPoint" not in rep and "xyz" not in rep):
+                # Efeito ambiente (ex.: label do sceneUnderstanding): sem direção, centrado no usuário
+                x = y = z = 0.0
+            elif "xyz" in rep and isinstance(rep["xyz"], dict):
                 xyz = rep["xyz"]
                 x = float(xyz.get("x", 0.0) or 0.0)
                 y = float(xyz.get("y", 0.0) or 0.0)
@@ -278,9 +331,20 @@ class MultiSelParser:
                 lon = float(center.get("lon", 0.0) or 0.0)
                 x, y, z = self._latlon_to_xyz(lat, lon, self.radius)
 
+            extra: dict[str, Any] = {}
+            for opt_name, value in (eff.get("opts") or {}).items():
+                if value not in (None, ""):
+                    extra[self.OPTS_TO_PROPERTY.get(opt_name, opt_name)] = value
+            if rep.get("propagation") not in (None, "", False):
+                extra["propagation"] = rep["propagation"]
+            if eff.get("isAmbient"):
+                extra["ambient"] = "true"
+
             parsed.append(
                 {
-                    "type_name": self._effect_type_name(eff.get("effectType", "Effect")),
+                    "source": eff,
+                    "type_name": type_name,
+                    "extra": extra,
                     "start": start_t,
                     "duration": duration,
                     "x": x,
