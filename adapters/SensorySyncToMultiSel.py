@@ -54,6 +54,7 @@ class MultiSelParser:
         year: str = "",
         scene_id: str = "scene 1",
         radius: float = 5.0,
+        origin: tuple[float, float, float] = (0.0, 0.0, 0.0),
         fps: float = 1.0,
         time_unit: str = "seconds",  # "seconds" | "frames"
     ):
@@ -63,6 +64,9 @@ class MultiSelParser:
         self.year = str(year)
         self.scene_id = scene_id
         self.radius = radius
+        # Centro da esfera dos efeitos no mundo do Unity: a posição dos olhos do
+        # usuário (o vídeo 360 é desenhado em volta dele, não da origem da cena)
+        self.origin = tuple(float(v) for v in origin)
         self.fps = fps
         self.time_unit = time_unit
         self.warnings: list[str] = []
@@ -331,6 +335,10 @@ class MultiSelParser:
                 lon = float(center.get("lon", 0.0) or 0.0)
                 x, y, z = self._latlon_to_xyz(lat, lon, self.radius)
 
+            x += self.origin[0]
+            y += self.origin[1]
+            z += self.origin[2]
+
             extra: dict[str, Any] = {}
             for opt_name, value in (eff.get("opts") or {}).items():
                 if value not in (None, ""):
@@ -389,11 +397,17 @@ class MultiSelParser:
 
     @staticmethod
     def _latlon_to_xyz(lat_deg: float, lon_deg: float, radius: float = 5.0) -> tuple[float, float, float]:
+        """lat/lon do SensorySynch360 -> direção no mundo do Unity (Y para cima).
+
+        Mesmo mapeamento do Skybox/Panoramic do Unity (u = 0.5 - atan2(z, x) / 2pi),
+        usado pelo vídeo 360 do AMUSEVR, e do latLonDegreeToCartesian do editor web
+        do SensorySynch360: lon 0 (centro do vídeo) = +X, lon +90 = +Z.
+        """
         lat = math.radians(lat_deg)
         lon = math.radians(lon_deg)
-        x = radius * math.cos(lat) * math.sin(lon)
+        x = radius * math.cos(lat) * math.cos(lon)
         y = radius * math.sin(lat)
-        z = radius * math.cos(lat) * math.cos(lon)
+        z = radius * math.cos(lat) * math.sin(lon)
         return x, y, z
 
     @staticmethod
