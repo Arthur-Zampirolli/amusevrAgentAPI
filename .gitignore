@@ -1,1 +1,6 @@
 venv
+cache/
+*/__pycache__/*
+
+config/helpers/__pycache__/ConfigHelper.cpython-312.pyc
+__pycache__/main.cpython-312.pyc
