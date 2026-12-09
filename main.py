@@ -1,7 +1,7 @@
 import base64
 from pathlib import Path
 
-from fastapi import Body, FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import Body, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 import uvicorn
 
 from controller.AudioSynthController import AudioSynthController
@@ -13,7 +13,7 @@ from controller.SensorySynchController import (
     SensorySynchController,
 )
 from controller.XMLController import XMLController
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from dotenv import load_dotenv
 from config.helpers.ConfigHelper import ConfigHelper
 import time
@@ -145,6 +145,37 @@ async def list_videos():
     return {"videos": controller.list_videos()}
 
 
+@app.get("/videos/{video_name:path}")
+async def download_video(
+    video_name: str,
+    playable: bool = Query(False, description="Converte para MP4 H.264 que o Quest toca (com cache)"),
+):
+    """Devolve o arquivo de um vídeo da pasta SENSORYSYNCH_VIDEO_DIR.
+
+    O AMUSEVR baixa o vídeo analisado para o dispositivo antes da
+    pré-visualização, já que o player só toca arquivos locais. Com
+    playable=true a resposta é sempre um MP4 que o Quest consegue tocar
+    (a primeira chamada de um vídeo incompatível espera a conversão).
+    """
+    controller = SensorySynchController(ConfigHelper())
+    if playable:
+        path = await controller.playable_video(video_name)
+        return FileResponse(path, media_type="video/mp4", filename=Path(video_name).stem + ".mp4")
+    path = controller.resolve_video(video_name)
+    return FileResponse(path, filename=path.name)
+
+
+@app.put("/videos/{video_name}")
+async def upload_video(video_name: str, request: Request):
+    """Recebe um vídeo (corpo = bytes do arquivo) na pasta SENSORYSYNCH_VIDEO_DIR.
+
+    O AMUSEVR usa para analisar o Video360 carregado na edição: envia o arquivo
+    local e depois chama /analyze com o video_name devolvido aqui.
+    """
+    controller = SensorySynchController(ConfigHelper())
+    return await controller.save_video(video_name, request.stream())
+
+
 @app.post("/analyze")
 async def analyze(data: dict = Body(...)):
     """Dispara a análise e devolve o job_uid na hora (não espera os módulos)."""
@@ -195,10 +226,13 @@ async def analyze_effects(job_uid: str, data: dict = Body(...)):
       ],
       "preset": "base",          (opcional, ver VALID_PRESETS)
       "scene_id": "scene 1",     (opcional)
-      "video_src": "video.mp4"   (opcional; padrão: video_name do /analyze)
+      "video_src": "video.mp4",  (opcional; padrão: video_name do /analyze)
+      "origin": {"x": 0, "y": 1.134, "z": 0}  (opcional; posição dos olhos do usuário na cena,
+                                              centro da esfera dos efeitos)
     }
     """
     preset = data.get("preset") or "base"
+    origin = SensorySynchController.parse_origin(data.get("origin"))
     if preset not in VALID_PRESETS:
         raise HTTPException(status_code=400, detail=f"preset inválido (use {', '.join(VALID_PRESETS)})")
 
@@ -210,7 +244,7 @@ async def analyze_effects(job_uid: str, data: dict = Body(...)):
     summary = controller.summarize_status(job_uid, raw)
     video_src = data.get("video_src") or summary["video_name"] or "video.mp4"
     xml_data, warnings, amusevr_effects = controller.effects_to_xml(
-        effects, video_src, data.get("scene_id") or "scene 1", raw_status=raw
+        effects, video_src, data.get("scene_id") or "scene 1", raw_status=raw, origin=origin
     )
     return {
         "job_uid": job_uid,

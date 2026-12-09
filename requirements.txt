@@ -10,3 +10,4 @@ nvidia-cudnn-cu12
 python-dotenv
 kokoro
 soundfile
+imageio-ffmpeg==0.8.2

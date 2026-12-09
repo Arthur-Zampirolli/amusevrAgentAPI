@@ -1,6 +1,12 @@
 import asyncio
 import base64
+import hashlib
+import json
 import mimetypes
+import os
+import re
+import shutil
+import subprocess
 import time
 from pathlib import Path
 
@@ -30,9 +36,120 @@ VALID_PRESETS = [
 
 VIDEO_EXTENSIONS = {".mp4", ".webm", ".mov", ".mkv"}
 
+# Vídeo "tocável" no Quest (VideoPlayer do Unity no Android usa o decodificador
+# do aparelho): MP4 com H.264 8-bit 4:2:0 e no máximo 4096 px no lado maior.
+# Fora disso o /videos/{nome}?playable=true converte com ffmpeg e guarda em cache.
+PLAYABLE_MAX_SIDE = 4096
+PLAYABLE_CACHE_DIR = Path(
+    os.environ.get("AMUSEVR_PLAYABLE_DIR")
+    or Path(__file__).resolve().parent.parent / "cache" / "playable"
+)
+_CONVERT_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+def _ffmpeg_exe() -> str:
+    """ffmpeg do sistema, se houver; senão o binário estático do pacote imageio-ffmpeg."""
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        raise HTTPException(
+            status_code=503,
+            detail="ffmpeg não disponível no servidor (instale ffmpeg ou o pacote imageio-ffmpeg)",
+        )
+
+
+def _probe_video(ffmpeg: str, path: Path) -> dict:
+    """Codec, formato de pixel e resolução do primeiro stream de vídeo (lidos do 'ffmpeg -i')."""
+    proc = subprocess.run([ffmpeg, "-hide_banner", "-i", str(path)],
+                          capture_output=True, text=True, errors="replace")
+    for line in proc.stderr.splitlines():
+        if "Video:" not in line:
+            continue
+        codec = re.search(r"Video: (\w+)", line)
+        size = re.search(r", (\d{2,5})x(\d{2,5})", line)
+        if not codec or not size:
+            continue
+        return {
+            "codec": codec.group(1),
+            "yuv420p": re.search(r"\byuv420p\b(?!1)", line) is not None,
+            "width": int(size.group(1)),
+            "height": int(size.group(2)),
+        }
+    return {}
+
+
+def _is_quest_playable(path: Path, probe: dict) -> bool:
+    return (
+        path.suffix.lower() == ".mp4"
+        and probe.get("codec") == "h264"
+        and probe.get("yuv420p", False)
+        and max(probe.get("width", 0), probe.get("height", 0)) <= PLAYABLE_MAX_SIDE
+    )
+
+
 # Metadados dos jobs disparados por esta API (o SensorySynch360 não guarda o nome do vídeo).
-# Fica em memória: reiniciar a API perde o nome do vídeo, mas o job continua consultável.
 _JOBS: dict[str, dict] = {}
+
+# O SensorySynch360 guarda o resultado dos módulos no Redis por só 180 s
+# (pipeline/rmq-consumer/rmq.py). Para o autor poder editar com calma, cada job
+# fica salvo em JOBS_DIR/<job_uid>.json: os metadados na criação e o status
+# completo assim que termina. Daí em diante o status vem do disco.
+JOBS_DIR = Path(
+    os.environ.get("AMUSEVR_JOBS_DIR")
+    or Path(__file__).resolve().parent.parent / "cache" / "jobs"
+)
+JOB_WATCH_SECONDS = 3
+JOB_WATCH_LIMIT_SECONDS = 4 * 60 * 60
+_JOB_UID_RE = re.compile(r"^[A-Za-z0-9_-]{1,100}$")
+_WATCHERS: set = set()
+
+
+def _job_path(job_uid: str) -> Path | None:
+    return JOBS_DIR / f"{job_uid}.json" if _JOB_UID_RE.match(job_uid or "") else None
+
+
+def _load_job(job_uid: str) -> dict:
+    path = _job_path(job_uid)
+    if path is None or not path.is_file():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_job(job_uid: str, data: dict) -> None:
+    path = _job_path(job_uid)
+    if path is None:
+        return
+    JOBS_DIR.mkdir(parents=True, exist_ok=True)
+    partial = path.with_suffix(".part")
+    partial.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    partial.replace(path)
+
+
+def _job_meta(job_uid: str) -> dict:
+    return _JOBS.get(job_uid) or _load_job(job_uid)
+
+
+def _is_final(raw: dict, expected_modules=None) -> bool:
+    """Todos os módulos com resposta, ou algum com erro: o resultado não muda mais.
+
+    expected_modules: os módulos pedidos no /analyze; enquanto algum ainda não
+    aparece no status, o job não está completo (não salva um resultado parcial).
+    """
+    if not raw:
+        return False
+    if expected_modules and any(module not in raw for module in expected_modules):
+        return False
+    statuses = [data if isinstance(data, dict) else {} for data in raw.values()]
+    if any(str(d.get("status")) in ("error", "crashed") for d in statuses):
+        return True
+    return all(d.get("response") is not None for d in statuses)
 
 
 class SensorySynchController:
@@ -65,6 +182,94 @@ class SensorySynchController:
                     "size_bytes": path.stat().st_size,
                 })
         return videos
+
+    async def save_video(self, video_name: str, chunks) -> dict:
+        """Grava na pasta de vídeos um arquivo recebido em partes (ex.: request.stream()).
+
+        Usado pelo AMUSEVR para enviar o Video360 carregado na edição. Grava em
+        "<nome>.part" e só renomeia no fim, para um envio interrompido não aparecer
+        em /videos. Um vídeo com o mesmo nome é substituído.
+        """
+        root = self._require_video_dir()
+        name = Path(video_name).name
+        if not name or name != video_name or name.startswith("."):
+            raise HTTPException(status_code=400, detail="Nome de vídeo inválido (use só o nome do arquivo)")
+        if Path(name).suffix.lower() not in VIDEO_EXTENSIONS:
+            raise HTTPException(
+                status_code=400,
+                detail="Formato não suportado: use " + ", ".join(sorted(VIDEO_EXTENSIONS)),
+            )
+
+        target = root / name
+        partial = root / (name + ".part")
+        size = 0
+        try:
+            with open(partial, "wb") as handle:
+                async for chunk in chunks:
+                    if chunk:
+                        handle.write(chunk)
+                        size += len(chunk)
+        except BaseException:
+            partial.unlink(missing_ok=True)
+            raise
+        if size == 0:
+            partial.unlink(missing_ok=True)
+            raise HTTPException(status_code=400, detail="Arquivo de vídeo vazio")
+        partial.replace(target)
+        return {"name": name, "size_bytes": size}
+
+    async def playable_video(self, video_name: str) -> Path:
+        """Caminho de uma versão do vídeo que o Quest consegue tocar.
+
+        Se o original já é compatível, devolve o próprio arquivo. Senão converte
+        para MP4 H.264 (até 4096 px, áudio AAC estéreo) e guarda em
+        PLAYABLE_CACHE_DIR, com chave pelo nome, tamanho e data do original:
+        a conversão só roda de novo se o vídeo mudar.
+        """
+        source = self.resolve_video(video_name)
+        ffmpeg = _ffmpeg_exe()
+        probe = await asyncio.to_thread(_probe_video, ffmpeg, source)
+        if _is_quest_playable(source, probe):
+            return source
+
+        stat = source.stat()
+        key_text = f"{source.relative_to(self.video_dir).as_posix()}|{stat.st_size}|{stat.st_mtime_ns}"
+        key = hashlib.sha1(key_text.encode("utf-8")).hexdigest()[:16]
+        PLAYABLE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        target = PLAYABLE_CACHE_DIR / f"{key}.mp4"
+        if target.is_file():
+            return target
+
+        lock = _CONVERT_LOCKS.setdefault(key, asyncio.Lock())
+        async with lock:
+            if target.is_file():
+                return target
+            partial = PLAYABLE_CACHE_DIR / f"{key}.part.mp4"
+            limit = PLAYABLE_MAX_SIDE
+            command = [
+                ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+                "-i", str(source),
+                "-map", "0:v:0", "-map", "0:a:0?",
+                "-vf", (f"scale='min(iw,{limit})':'min(ih,{limit})'"
+                        ":force_original_aspect_ratio=decrease:force_divisible_by=2"),
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+                "-pix_fmt", "yuv420p", "-profile:v", "high",
+                "-c:a", "aac", "-b:a", "160k", "-ac", "2",
+                "-movflags", "+faststart",
+                str(partial),
+            ]
+            started = time.time()
+            process = await asyncio.create_subprocess_exec(
+                *command, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+            _, stderr = await process.communicate()
+            if process.returncode != 0:
+                partial.unlink(missing_ok=True)
+                tail = stderr.decode("utf-8", "replace").strip().splitlines()[-3:]
+                raise HTTPException(status_code=500,
+                                    detail="Falha ao converter o vídeo: " + " | ".join(tail))
+            partial.replace(target)
+            print(f"[playable] {video_name} -> {target.name} ({probe}) em {time.time() - started:.0f}s")
+        return target
 
     def resolve_video(self, video_name: str) -> Path:
         root = self._require_video_dir()
@@ -135,17 +340,49 @@ class SensorySynchController:
         res = await asyncio.to_thread(self._request, "POST", "/api/upload_video", 600, json=payload)
         job_uid = res.get("job_uid")
         if job_uid:
-            _JOBS[job_uid] = {
+            meta = {
+                "job_uid": job_uid,
                 "video_name": video_name or (Path(video_path).name if video_path else None),
                 "modules": payload["modules"],
                 "created_at": time.time(),
             }
+            _JOBS[job_uid] = meta
+            await asyncio.to_thread(_save_job, job_uid, meta)
+            # Guarda o resultado mesmo que ninguém consulte o status quando terminar
+            task = asyncio.create_task(self._watch_job(job_uid))
+            _WATCHERS.add(task)
+            task.add_done_callback(_WATCHERS.discard)
         return res
 
     async def get_modules_status(self, job_uid: str) -> dict:
-        return await asyncio.to_thread(
+        """Status do job: do disco se já terminou, senão do SensorySynch360 (e salva ao terminar)."""
+        stored = await asyncio.to_thread(_load_job, job_uid)
+        if stored.get("raw_status"):
+            return stored["raw_status"]
+        raw = await asyncio.to_thread(
             self._request, "GET", "/api/get_modules_status", 30, params={"user_id": job_uid}
         )
+        meta = stored or _JOBS.get(job_uid) or {"job_uid": job_uid}
+        if _is_final(raw, meta.get("modules")):
+            record = dict(meta)
+            record["raw_status"] = raw
+            record["finished_at"] = time.time()
+            await asyncio.to_thread(_save_job, job_uid, record)
+        return raw
+
+    async def _watch_job(self, job_uid: str) -> None:
+        started = time.time()
+        while time.time() - started < JOB_WATCH_LIMIT_SECONDS:
+            await asyncio.sleep(JOB_WATCH_SECONDS)
+            try:
+                raw = await self.get_modules_status(job_uid)
+            except Exception as e:  # SensorySynch360 fora do ar por um instante: tenta de novo
+                print(f"[jobs] {job_uid}: falha ao consultar status ({e})")
+                continue
+            if _load_job(job_uid).get("raw_status"):
+                print(f"[jobs] {job_uid}: resultado salvo em {JOBS_DIR}")
+                return
+        print(f"[jobs] {job_uid}: desisti de acompanhar após {JOB_WATCH_LIMIT_SECONDS} s")
 
     async def get_finished_job(self, job_uid: str) -> dict:
         """Status bruto do job; erro se o job não existe, falhou ou ainda está rodando."""
@@ -173,7 +410,11 @@ class SensorySynchController:
     @staticmethod
     def summarize_status(job_uid: str, raw: dict) -> dict:
         if not raw:
-            raise HTTPException(status_code=404, detail=f"Job não encontrado: {job_uid}")
+            raise HTTPException(
+                status_code=404,
+                detail=f"Job não encontrado: {job_uid} (o resultado expirou no SensorySynch360 "
+                       "antes de ser salvo; analise o vídeo de novo)",
+            )
         modules = []
         for name, data in raw.items():
             data = data if isinstance(data, dict) else {}
@@ -189,7 +430,7 @@ class SensorySynchController:
                 "done": data.get("response") is not None,
             })
         failed = [m["module"] for m in modules if m["status"] == "error"]
-        job = _JOBS.get(job_uid, {})
+        job = _job_meta(job_uid)
         return {
             "job_uid": job_uid,
             "video_name": job.get("video_name"),
@@ -277,19 +518,31 @@ class SensorySynchController:
     # MultiSEL
     # ------------------------------------------------------------------
 
-    def _parser(self, scene_id: str = "scene 1") -> MultiSelParser:
+    def _parser(self, scene_id: str = "scene 1", origin=None) -> MultiSelParser:
         return MultiSelParser(
             project_id="Project-1",
             title="MultiSEL for AMUSE VR",
             author=getattr(self.config, "author", "") or "",
             year=str(getattr(self.config, "year", "") or ""),
             scene_id=scene_id,
+            origin=origin or (0.0, 0.0, 0.0),
         )
 
+    @staticmethod
+    def parse_origin(raw) -> tuple[float, float, float]:
+        """{"x":..,"y":..,"z":..} do Unity (posição dos olhos do usuário); ausente = (0, 0, 0)."""
+        if raw in (None, ""):
+            return (0.0, 0.0, 0.0)
+        try:
+            return (float(raw["x"]), float(raw["y"]), float(raw["z"]))
+        except (KeyError, TypeError, ValueError):
+            raise HTTPException(status_code=400, detail='origin inválido (use {"x": 0, "y": 1.2, "z": 0})')
+
     def effects_to_xml(self, effects: list, video_src: str, scene_id: str = "scene 1",
-                       raw_status: dict | None = None) -> tuple[str, list[str], list[dict]]:
+                       raw_status: dict | None = None,
+                       origin=None) -> tuple[str, list[str], list[dict]]:
         """Converte a timeline do SensorySynch360 em MultiSEL e na lista amusevr_effects (formato do Unity)."""
-        parser = self._parser(scene_id)
+        parser = self._parser(scene_id, origin)
         xml = parser.convert(effects, video_src=video_src)
         origins = self._label_index(raw_status or {})
         amusevr_effects = []
